@@ -350,3 +350,73 @@ def test_failed_fetch_keeps_the_last_good_forecast(monkeypatch):
     clock.get_weather()
 
     assert clock.weather == _GOOD_FORECAST
+
+
+def _render_with_weather(monkeypatch, weather):
+    """Render one digital frame with ``weather`` as the cached forecast."""
+    clock_module = _load_clock_module(monkeypatch)
+    monkeypatch.setattr(clock_module, "datetime", FakeDateTime)
+    monkeypatch.setattr(clock_module.Clock, "get_weather", lambda self: self.weather)
+    clock = clock_module.Clock(width=28, height=28)
+    clock.weather = weather
+    clock.update_frame()
+    return clock_module, clock
+
+
+def test_sub_zero_temperatures_render_with_a_minus_sign(monkeypatch):
+    """A frosty forecast used to raise on the missing '-' glyph and kill the app."""
+    _, clock = _render_with_weather(
+        monkeypatch,
+        {"current_temperature": -3, "max_temperature_today": -1, "hourly_rain_forecast": []},
+    )
+
+    text_rows = clock.frame[14:19]
+    # The readout starts with the two-pixel minus on the glyph's middle row.
+    assert text_rows[2, 1:3].tolist() == [1, 1]
+    assert text_rows[[0, 1, 3, 4], 1:3].sum() == 0
+
+
+def test_empty_rain_forecast_renders_without_a_strip(monkeypatch):
+    """Late in the day the API has no slots left for today; that must not raise."""
+    _, clock = _render_with_weather(
+        monkeypatch,
+        {"current_temperature": 20, "max_temperature_today": 25, "hourly_rain_forecast": []},
+    )
+
+    assert clock.frame[14:19].any()
+    assert clock.frame[20:24].sum() == 0
+
+
+def test_temperature_readout_sheds_degree_signs_to_fit(monkeypatch):
+    clock_module = _load_clock_module(monkeypatch)
+    clock = clock_module.Clock(width=28, height=28)
+
+    def readout(current, high):
+        return clock._temperature_text(
+            {"current_temperature": current, "max_temperature_today": high}
+        )
+
+    assert readout(10, 12) == "10°/12°"
+    assert readout(-5, -1) == "-5°/-1°"
+    assert readout(-10, -5) == "-10°/-5"
+    assert readout(-12, -10) == "-12/-10"
+
+
+def test_undrawable_forecast_is_dropped_and_the_time_stays(monkeypatch, caplog):
+    """A malformed payload costs the weather readout, not the whole clock face."""
+    with caplog.at_level("ERROR", logger="app.modes.clock"):
+        _, clock = _render_with_weather(
+            monkeypatch,
+            {
+                "current_temperature": 20,
+                "max_temperature_today": 25,
+                "hourly_rain_forecast": [{"time": "soon", "rain_probability": 0.5}],
+            },
+        )
+
+    assert clock.weather is None
+    assert clock.frame[14:24].sum() == 0
+    # Date, time and the hour bar are still drawn.
+    assert clock.frame[0:5].any()
+    assert (clock.frame[25, 1:27] == 1).all()
+    assert any("could not be drawn" in record.message for record in caplog.records)

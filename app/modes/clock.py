@@ -3,12 +3,14 @@ import math
 import threading
 import time
 from datetime import datetime
+from itertools import zip_longest
 from typing import Any
 
 import numpy as np
 
 from app.modes.contracts import Frame
 from app.services.draw import draw_line, fill_circle, thick_line
+from app.services.text import width as text_width
 from app.services.text import write, write_centered
 from app.services.weather import get_weather_forecast
 
@@ -33,6 +35,13 @@ class Clock:
     STYLE_DIGITAL = "digital"
     STYLE_ANALOG = "analog"
     STYLES = (STYLE_DIGITAL, STYLE_ANALOG)
+
+    # Digital-face weather readout: the temperature text, and the rows it shares
+    # with the rain strip (cleared when a forecast turns out to be undrawable).
+    WEATHER_TEXT_X = 1
+    WEATHER_TEXT_Y = 14
+    WEATHER_TEXT_SIZE = 5
+    WEATHER_ROWS = slice(14, 24)
 
     def __init__(self, width: int, height: int) -> None:
         self.width = width
@@ -161,27 +170,58 @@ class Clock:
 
         weather = self.get_weather()
         if weather is not None:
-            write(
-                self.frame,
-                f"{weather['current_temperature']}°/{weather['max_temperature_today']}°",
-                x=1,
-                y=14,
-                size=5,
-                style="regular",
-            )
-            self.frame[20:24, 1:27] = 0
-            # Each forecast paints only its own band (up to the next entry's
-            # hour; the last one extends to the strip's right edge), so the
-            # rendering is independent of the API's ordering.
-            forecasts = sorted(
-                weather["hourly_rain_forecast"],
-                key=lambda entry: int(entry["time"].split(":")[0]),
-            )
-            for entry, next_entry in zip(forecasts, [*forecasts[1:], None], strict=True):
-                hour = int(entry["time"].split(":")[0])
-                end_col = 26 if next_entry is None else int(next_entry["time"].split(":")[0]) + 1
-                rain_rows = max(0, min(4, round(entry["rain_probability"] * 4)))
-                self.frame[24 - rain_rows : 24, hour + 1 : end_col] = 1
+            try:
+                self._render_weather(weather)
+            except (KeyError, TypeError, ValueError):
+                # The forecast is external data. One the face cannot draw is
+                # dropped (until the next refresh) so the failure is logged once
+                # rather than every frame, and the date and time stay on screen.
+                logger.exception("Discarding weather forecast that could not be drawn")
+                self.weather = None
+                self.frame[Clock.WEATHER_ROWS, :] = 0
+
+    def _render_weather(self, weather: dict[str, Any]) -> None:
+        """Draw the temperature readout and the hourly rain strip."""
+        write(
+            self.frame,
+            self._temperature_text(weather),
+            x=Clock.WEATHER_TEXT_X,
+            y=Clock.WEATHER_TEXT_Y,
+            size=Clock.WEATHER_TEXT_SIZE,
+            style="regular",
+        )
+        self.frame[20:24, 1:27] = 0
+        # Each forecast paints only its own band (up to the next entry's
+        # hour; the last one extends to the strip's right edge), so the
+        # rendering is independent of the API's ordering.
+        forecasts = sorted(
+            weather["hourly_rain_forecast"],
+            key=lambda entry: int(entry["time"].split(":")[0]),
+        )
+        # zip_longest pairs the last entry with None and yields nothing for an
+        # empty forecast, which is what the API returns once today's last
+        # forecast slot has passed.
+        for entry, next_entry in zip_longest(forecasts, forecasts[1:]):
+            hour = int(entry["time"].split(":")[0])
+            end_col = 26 if next_entry is None else int(next_entry["time"].split(":")[0]) + 1
+            rain_rows = max(0, min(4, round(entry["rain_probability"] * 4)))
+            self.frame[24 - rain_rows : 24, hour + 1 : end_col] = 1
+
+    def _temperature_text(self, weather: dict[str, Any]) -> str:
+        """Return the current/max readout, shedding degree signs until it fits.
+
+        The full form fills the panel width with two-digit positive values, so
+        sub-zero double digits (extra minus signs) need a shorter form rather
+        than a glyph cut off at the panel edge.
+        """
+        current = weather["current_temperature"]
+        high = weather["max_temperature_today"]
+        candidates = (f"{current}°/{high}°", f"{current}°/{high}", f"{current}/{high}")
+        available = self.width - Clock.WEATHER_TEXT_X
+        for candidate in candidates:
+            if text_width(candidate, size=Clock.WEATHER_TEXT_SIZE, style="regular") <= available:
+                return candidate
+        return candidates[-1]
 
     def _render_analog(self) -> None:
         """Render an analog face: a white disc with black hour/minute hands.

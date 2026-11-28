@@ -100,3 +100,17 @@ def test_classic_size6_monospace_glyphs_are_fixed_width():
     mono = get_font_definition("classic", 6, "monospace")
     assert mono.cell_width == 5
     assert all(glyph.shape[1] == mono.cell_width for glyph in mono.glyphs.values())
+
+
+@pytest.mark.parametrize(
+    ("size", "style"),
+    [(5, "regular"), (5, "monospace"), (6, "regular"), (6, "monospace")],
+)
+def test_classic_family_renders_a_minus_sign(size, style):
+    """Sub-zero temperatures on the clock need '-' in every classic face."""
+    frame = np.zeros((8, 28), dtype=np.uint8)
+
+    text_module.write(frame, "-1", size=size, style=style)
+
+    assert frame.any()
+    assert "-" in text_module.supported_characters(sizes=[size], styles=[style])
